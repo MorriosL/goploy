@@ -5,6 +5,7 @@
 package deploy
 
 import (
+	"errors"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -117,5 +118,68 @@ func TestAfterDeployShellRefs(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSwitchReleaseRendersOnlyHistoricalScript(t *testing.T) {
+	server := model.ProjectServer{ServerID: 3, Server: model.Server{OS: model.ServerOSLinux}}
+	task := Gsync{
+		Project:        model.Project{ID: 7, Path: "/app/current", SymlinkPath: "/app/releases", LastPublishToken: "previous"},
+		ProjectServers: model.ProjectServers{server},
+		CommitInfo:     repo.CommitInfo{Commit: "abcdef1234", Branch: "origin/old", Tag: "v1"},
+	}
+	task.Project.Script.AfterDeploy.Content = "echo ${COMMIT_BRANCH} ${COMMIT_TAG} ${COMMIT_ID} ${SERVER_SERIAL_NUMBER}/${SERVER_TOTAL_NUMBER}"
+	var commands, inputs []string
+	job, err := task.prepareRollback(server, 1, func(command, input string) error {
+		commands = append(commands, command)
+		if input != "" {
+			inputs = append(inputs, input)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = job(); err != nil || len(inputs) != 1 || inputs[0] != "echo origin/old v1 abcdef1234 1/1" {
+		t.Fatalf("uploaded scripts = %q, err = %v", inputs, err)
+	}
+	if len(commands) != 4 || !strings.Contains(commands[1], "/app/releases/previous/goploy-after-deploy-p7-s3.sh") ||
+		!strings.Contains(commands[2], "./releases/previous") || !strings.Contains(commands[2], "/app/current/goploy-after-deploy-p7-s3.sh") {
+		t.Fatalf("unexpected rollback commands: %q", commands)
+	}
+}
+
+func TestRollbackDockerfileNeedsHistoricalCheckout(t *testing.T) {
+	task := Gsync{Project: model.Project{RepoType: model.RepoGit, LastPublishToken: "old"}, CommitInfo: repo.CommitInfo{Commit: "abcdef1234"}}
+	task.Project.Script.AfterDeploy.Mode = "yaml"
+	task.Project.Script.AfterDeploy.Content = `steps:
+  - image: worker:${COMMIT_SHORT_ID}
+    imageOptions:
+      dockerfile: Dockerfile
+    commands: ["echo ${COMMIT_ID}"]`
+	_, err := task.prepareRollback(model.ProjectServer{}, 0, func(string, string) error {
+		t.Fatal("a local image build must select the historical checkout before switching the release")
+		return nil
+	})
+	if !errors.Is(err, ErrRebuildRequired) {
+		t.Fatalf("expected a rebuild, got %v", err)
+	}
+}
+
+func TestRollbackFailureDoesNotReplayScripts(t *testing.T) {
+	task := Gsync{Project: model.Project{Path: "/app/current", SymlinkPath: "/app/releases", LastPublishToken: "old"}}
+	task.Project.Script.AfterDeploy.Content = "echo ${COMMIT_ID}"
+	failed := errors.New("script failed")
+	job, err := task.prepareRollback(model.ProjectServer{}, 0, func(command, _ string) error {
+		if strings.Contains(command, "bash ") {
+			return failed
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := job(); !errors.Is(err, failed) || errors.Is(err, ErrRebuildRequired) {
+		t.Fatalf("unexpected script failure: %v", err)
 	}
 }

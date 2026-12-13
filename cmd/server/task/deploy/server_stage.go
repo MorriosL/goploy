@@ -86,70 +86,9 @@ func (gsync *Gsync) serverStage() error {
 			}
 		}
 
-		if len(scripts) > 0 && scripts[0].Step != nil {
-			dockerConfig := docker.Config{
-				ProjectID:   project.ID,
-				ProjectPath: project.Path,
-				Server:      projectServer.Server,
-			}
-
-			if err := dockerConfig.Setup(); err != nil {
-				log.Error(fmt.Sprintf("projectID: %d err: %s", project.ID, err))
-				publishTraceModel.Detail = err.Error()
-				publishTraceModel.State = model.Fail
-				if _, err := publishTraceModel.AddRow(); err != nil {
-					log.Errorf(projectLogFormat, project.ID, err)
-				}
-				ch <- syncMessage{
-					serverName: projectServer.Server.Name,
-					projectID:  project.ID,
-					detail:     err.Error(),
-					state:      model.ProjectFail,
-				}
-				return
-			}
-
-			for _, script := range scripts {
-				publishTraceModel.Type = model.AfterDeploy
-				publishTraceModel.InsertTime = time.Now().Format("20060102150405")
-
-				step := *script.Step
-				dockerOutput, dockerErr := dockerConfig.Run(step)
-
-				ext, _ = json.Marshal(struct {
-					ServerID   int64  `json:"serverId"`
-					ServerName string `json:"serverName"`
-					Script     string `json:"script"`
-					Step       string `json:"step"`
-				}{projectServer.ServerID, projectServer.Server.Name, script.Content, step.Name})
-				publishTraceModel.Ext = string(ext)
-
-				scriptFullName := filepath.Join(config.GetProjectPath(project.ID), step.ScriptName)
-				_ = os.Remove(scriptFullName)
-
-				if dockerErr != nil {
-					log.Error(fmt.Sprintf("projectID: %d run docker script err: %s", project.ID, dockerErr))
-					publishTraceModel.Detail = fmt.Sprintf("err: %s\noutput: %s", dockerErr, dockerOutput)
-					publishTraceModel.State = model.Fail
-					if _, err := publishTraceModel.AddRow(); err != nil {
-						log.Errorf(projectLogFormat, project.ID, err)
-					}
-					ch <- syncMessage{
-						serverName: projectServer.Server.Name,
-						projectID:  project.ID,
-						detail:     fmt.Sprintf("err: %s\noutput: %s", dockerErr, dockerOutput),
-						state:      model.ProjectFail,
-					}
-					return
-				} else {
-					publishTraceModel.Detail = dockerOutput
-					publishTraceModel.State = model.Success
-					if _, err := publishTraceModel.AddRow(); err != nil {
-						log.Error("projectID: " + strconv.FormatInt(project.ID, 10) + " " + err.Error())
-					}
-				}
-			}
-		} else {
+		runYAML := len(scripts) > 0 && scripts[0].Step != nil
+		// Switch the symlink before Docker mounts project.Path as well.
+		if !runYAML || project.SymlinkPath != "" {
 			var afterDeployCommands []string
 			cmdEntity := cmd.New(projectServer.Server.OS)
 			if len(project.SymlinkPath) != 0 {
@@ -158,7 +97,7 @@ func (gsync *Gsync) serverStage() error {
 			}
 
 			var scriptContent string
-			if len(scripts) > 0 {
+			if !runYAML && len(scripts) > 0 {
 				scriptContent = scripts[0].Content
 				afterDeployScriptPath := cmd.Join(project.Path, scripts[0].Name)
 				afterDeployCommands = append(afterDeployCommands, cmdEntity.Script(project.Script.AfterDeploy.Mode, afterDeployScriptPath))
@@ -243,6 +182,71 @@ func (gsync *Gsync) serverStage() error {
 			publishTraceModel.State = model.Success
 			if _, err := publishTraceModel.AddRow(); err != nil {
 				log.Error("projectID: " + strconv.FormatInt(project.ID, 10) + " " + err.Error())
+			}
+		}
+
+		if runYAML {
+			dockerConfig := docker.Config{
+				ProjectID:   project.ID,
+				ProjectPath: project.Path,
+				Server:      projectServer.Server,
+			}
+
+			if err := dockerConfig.Setup(); err != nil {
+				log.Error(fmt.Sprintf("projectID: %d err: %s", project.ID, err))
+				publishTraceModel.Detail = err.Error()
+				publishTraceModel.State = model.Fail
+				if _, err := publishTraceModel.AddRow(); err != nil {
+					log.Errorf(projectLogFormat, project.ID, err)
+				}
+				ch <- syncMessage{
+					serverName: projectServer.Server.Name,
+					projectID:  project.ID,
+					detail:     err.Error(),
+					state:      model.ProjectFail,
+				}
+				return
+			}
+
+			for _, script := range scripts {
+				publishTraceModel.Type = model.AfterDeploy
+				publishTraceModel.InsertTime = time.Now().Format("20060102150405")
+
+				step := *script.Step
+				dockerOutput, dockerErr := dockerConfig.Run(step)
+
+				ext, _ = json.Marshal(struct {
+					ServerID   int64  `json:"serverId"`
+					ServerName string `json:"serverName"`
+					Script     string `json:"script"`
+					Step       string `json:"step"`
+				}{projectServer.ServerID, projectServer.Server.Name, script.Content, step.Name})
+				publishTraceModel.Ext = string(ext)
+
+				scriptFullName := filepath.Join(config.GetProjectPath(project.ID), step.ScriptName)
+				_ = os.Remove(scriptFullName)
+
+				if dockerErr != nil {
+					log.Error(fmt.Sprintf("projectID: %d run docker script err: %s", project.ID, dockerErr))
+					publishTraceModel.Detail = fmt.Sprintf("err: %s\noutput: %s", dockerErr, dockerOutput)
+					publishTraceModel.State = model.Fail
+					if _, err := publishTraceModel.AddRow(); err != nil {
+						log.Errorf(projectLogFormat, project.ID, err)
+					}
+					ch <- syncMessage{
+						serverName: projectServer.Server.Name,
+						projectID:  project.ID,
+						detail:     fmt.Sprintf("err: %s\noutput: %s", dockerErr, dockerOutput),
+						state:      model.ProjectFail,
+					}
+					return
+				} else {
+					publishTraceModel.Detail = dockerOutput
+					publishTraceModel.State = model.Success
+					if _, err := publishTraceModel.AddRow(); err != nil {
+						log.Error("projectID: " + strconv.FormatInt(project.ID, 10) + " " + err.Error())
+					}
+				}
 			}
 		}
 
