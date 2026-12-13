@@ -19,6 +19,9 @@ import (
 
 type GitRepo struct{}
 
+// Use NUL delimiters so punctuation in commit subjects and refs stays intact.
+const gitLogFormat = "--pretty=format:%x00%H%x00%an%x00%at%x00%s%x00%d%x00"
+
 func (GitRepo) CanRollback() bool {
 	return true
 }
@@ -149,34 +152,13 @@ func (GitRepo) BranchList(projectID int64) ([]string, error) {
 }
 
 func (GitRepo) CommitLog(projectID int64, rows int) ([]CommitInfo, error) {
-	git := pkg.GIT{Dir: config.GetProjectPath(projectID)}
-
-	if err := git.Log("--stat", "--pretty=format:`start`%H`%an`%at`%s`%d`", "-n", strconv.Itoa(rows)); err != nil {
-		return []CommitInfo{}, err
-	}
-
-	list := parseGITLog(git.Output.String())
-	return list, nil
+	return readGitLog(&pkg.GIT{Dir: config.GetProjectPath(projectID)}, rows)
 }
 
 func (GitRepo) BranchLog(projectID int64, branch string, rows int) ([]CommitInfo, error) {
-	git := pkg.GIT{Dir: config.GetProjectPath(projectID)}
-
-	if err := git.Log(branch, "--stat", "--pretty=format:`start`%H`%an`%at`%s`%d`", "-n", strconv.Itoa(rows)); err != nil {
-		return []CommitInfo{}, err
-	}
-
-	list := parseGITLog(git.Output.String())
-	return list, nil
+	return readGitLog(&pkg.GIT{Dir: config.GetProjectPath(projectID)}, rows, branch)
 }
 
-// TagLog
-// delete all local tags
-// git tag -l | xargs git tag -d
-// get remote tags
-// git fetch --prune --tags
-// show records
-// git log --tags --simplify-by-decoration -n {rows} --no-walk --stat --pretty=format:"%H %an %at %s %d"
 func (GitRepo) TagLog(projectID int64, rows int) ([]CommitInfo, error) {
 	git := pkg.GIT{Dir: config.GetProjectPath(projectID)}
 	if err := git.Add("."); err != nil {
@@ -207,46 +189,42 @@ func (GitRepo) TagLog(projectID int64, rows int) ([]CommitInfo, error) {
 		return []CommitInfo{}, err
 	}
 
-	if err := git.Log("--tags", "-n", strconv.Itoa(rows), "--no-walk", "--stat", "--pretty=format:`start`%H`%an`%at`%s`%d`"); err != nil {
+	return readGitLog(&git, rows, "--tags", "--no-walk")
+}
+
+func readGitLog(git *pkg.GIT, rows int, args ...string) ([]CommitInfo, error) {
+	// Keep %d independent of log.decorate and log.excludeDecoration.
+	args = append(args, "--decorate=short", "--decorate-refs=refs/tags", "--stat", gitLogFormat, "-n", strconv.Itoa(rows))
+	if err := git.Log(args...); err != nil {
 		return []CommitInfo{}, err
 	}
-
-	list := parseGITLog(git.Output.String())
-	return list, nil
+	return parseGITLog(git.Output.String()), nil
 }
 
 func parseGITLog(rawCommitLog string) []CommitInfo {
-	unformatCommitList := strings.Split(rawCommitLog, "`start`")
-	unformatCommitList = unformatCommitList[1:]
-	var commitList []CommitInfo
-	for _, commitRow := range unformatCommitList {
-		commitRowSplit := strings.Split(commitRow, "`")
-		timestamp, _ := strconv.ParseInt(commitRowSplit[2], 10, 64)
+	// Each record contains five pretty-format fields followed by --stat output.
+	fields := strings.Split(rawCommitLog, "\x00")[1:]
+	commitList := make([]CommitInfo, 0, len(fields)/6)
+	for ; len(fields) >= 6; fields = fields[6:] {
+		timestamp, _ := strconv.ParseInt(fields[2], 10, 64)
 		commitList = append(commitList, CommitInfo{
-			Commit:    commitRowSplit[0],
-			Author:    commitRowSplit[1],
+			Commit:    fields[0],
+			Author:    fields[1],
 			Timestamp: timestamp,
-			Message:   commitRowSplit[3],
-			Tag:       extractTag(commitRowSplit[4]),
-			Diff:      strings.Trim(commitRowSplit[5], "\n"),
+			Message:   fields[3],
+			Tag:       extractTag(fields[4]),
+			Diff:      strings.Trim(fields[5], "\n"),
 		})
-	}
-	if len(commitList) == 0 {
-		return []CommitInfo{}
 	}
 	return commitList
 }
 
 func extractTag(raw string) string {
-	if len(raw) < 3 {
-		return ""
-	}
-	raw = raw[2 : len(raw)-1]
-	for _, row := range strings.Split(raw, ",") {
-		if strings.Contains(row, "tag: ") {
-			raw = row[5:]
-			break
+	raw = strings.TrimSuffix(strings.TrimPrefix(raw, " ("), ")")
+	for _, ref := range strings.Split(raw, ", ") {
+		if tag, ok := strings.CutPrefix(ref, "tag: "); ok {
+			return tag
 		}
 	}
-	return raw
+	return ""
 }

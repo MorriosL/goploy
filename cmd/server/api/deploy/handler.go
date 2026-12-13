@@ -20,20 +20,15 @@ import (
 	"github.com/zhenorzz/goploy/cmd/server/task/deploy"
 	"github.com/zhenorzz/goploy/config"
 	"github.com/zhenorzz/goploy/internal/model"
-	"github.com/zhenorzz/goploy/internal/pipeline/docker"
 	"github.com/zhenorzz/goploy/internal/pkg"
-	"github.com/zhenorzz/goploy/internal/pkg/cmd"
 	"github.com/zhenorzz/goploy/internal/repo"
 	"github.com/zhenorzz/goploy/internal/server"
 	"github.com/zhenorzz/goploy/internal/server/response"
-	"github.com/zhenorzz/goploy/internal/transmitter"
-	"gopkg.in/yaml.v3"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -604,7 +599,6 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 	if err := gp.Decode(&reqData); err != nil {
 		return response.JSON{Code: response.Error, Message: err.Error()}
 	}
-	var err error
 	publishTraceList, err := model.PublishTrace{Token: reqData.Token, NamespaceID: gp.Namespace.ID}.GetListByTokenInNamespace()
 	if err != nil {
 		return response.JSON{Code: response.Error, Message: err.Error()}
@@ -620,215 +614,117 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 		return response.JSON{Code: response.Error, Message: err.Error()}
 	}
 
-	needToPublish := project.SymlinkPath == ""
-	var commitInfo repo.CommitInfo
-	publishTraceServerCount := 0
-	for _, publishTrace := range publishTraceList {
-		// publish failed
-		if publishTrace.State == 0 {
-			needToPublish = true
-			break
-		}
-
-		if publishTrace.Type == model.Queue {
-			var queueExt model.PublishTraceQueueExt
-			if publishTrace.Ext != "" {
-				err := json.Unmarshal([]byte(publishTrace.Ext), &queueExt)
-				if err != nil {
-					return response.JSON{Code: response.Error, Message: err.Error()}
-				}
-				// set the token script
-				project.Script = queueExt.Script
-			}
-		} else if publishTrace.Type == model.Pull {
-			err := json.Unmarshal([]byte(publishTrace.Ext), &commitInfo)
-			if err != nil {
+	task, canRollback, err := rebuildTask(project, projectServers, publishTraceList)
+	if err != nil {
+		return response.JSON{Code: response.Error, Message: err.Error()}
+	}
+	task.UserInfo = gp.UserInfo
+	task.Project.PublisherID = gp.UserInfo.ID
+	task.Project.PublisherName = gp.UserInfo.Name
+	if canRollback {
+		err = task.Rollback()
+		if err == nil {
+			task.Project.DeployState = model.ProjectSuccess
+			_ = model.PublishTrace{
+				Token:      task.Project.LastPublishToken,
+				UpdateTime: time.Now().Format("20060102150405"),
+			}.EditUpdateTimeByToken()
+			if err := task.Project.Publish(); err != nil {
 				return response.JSON{Code: response.Error, Message: err.Error()}
 			}
-		} else if publishTrace.Type == model.Deploy {
-			for _, projectServer := range projectServers {
-				if strings.Contains(publishTrace.Ext, projectServer.Server.IP) {
-					publishTraceServerCount++
+			return response.JSON{Data: RespData{Type: "symlink", Token: task.Project.LastPublishToken}}
+		}
+		log.Errorf("projectID: %d rollback error: %s", project.ID, err)
+		if !errors.Is(err, deploy.ErrRebuildRequired) {
+			return response.JSON{Code: response.Error, Message: "rollback failed, check the server log"}
+		}
+	}
+
+	repoEntity, err := repo.GetRepo(project.RepoType)
+	if err != nil {
+		return response.JSON{Code: response.Error, Message: err.Error()}
+	}
+	if !repoEntity.CanRollback() {
+		return response.JSON{Code: response.Error, Message: fmt.Sprintf("cannot rebuild %s repo without a usable saved release", project.RepoType)}
+	}
+
+	// Retrying a failed pull can still follow the configured branch. Never
+	// substitute its current head for a previously deployed revision.
+	if task.CommitID == "" {
+		for _, trace := range publishTraceList {
+			if trace.Type == model.Deploy {
+				return response.JSON{Code: response.Error, Message: "cannot rebuild release without a recorded commit ID"}
+			}
+		}
+	}
+
+	task.Project.DeployState = model.ProjectDeploying
+	task.Project.LastPublishToken = uuid.New().String()
+	if err := task.Project.Publish(); err != nil {
+		return response.JSON{Code: response.Error, Message: err.Error()}
+	}
+	deploy.AddTask(task)
+	return response.JSON{Data: RespData{Type: "publish", Token: task.Project.LastPublishToken}}
+}
+
+func rebuildTask(project model.Project, servers model.ProjectServers, traces model.PublishTraces) (deploy.Gsync, bool, error) {
+	task := deploy.Gsync{Project: project, ProjectServers: servers}
+	task.Project.LastPublishToken = traces[0].Token
+	canRollback := project.SymlinkPath != "" && len(servers) != 0
+	deployed := make(map[int64]bool)
+	for _, trace := range traces {
+		if trace.State == model.Fail {
+			canRollback = false
+			continue
+		}
+		switch trace.Type {
+		case model.Queue:
+			if trace.Ext != "" {
+				var queue model.PublishTraceQueueExt
+				if err := json.Unmarshal([]byte(trace.Ext), &queue); err != nil {
+					return task, false, err
+				}
+				task.Project.Script = queue.Script
+			}
+		case model.Pull:
+			if trace.Ext != "" {
+				if err := json.Unmarshal([]byte(trace.Ext), &task.CommitInfo); err != nil {
+					return task, false, err
+				}
+				// Older Git traces stored a leading space or the full HEAD
+				// decoration when no tag was present.
+				tag := strings.TrimSpace(task.CommitInfo.Tag)
+				if strings.HasPrefix(tag, "HEAD -> ") || strings.Contains(tag, ", ") {
+					tag = ""
+				}
+				task.CommitInfo.Tag = tag
+				task.CommitID = task.CommitInfo.Commit
+				task.Branch = task.CommitInfo.Branch
+			}
+		case model.Deploy:
+			// SFTP traces may have no address in the command. Older
+			// releases only stored the command, so keep the IP fallback.
+			var ext struct {
+				ServerID int64 `json:"serverId"`
+			}
+			if json.Unmarshal([]byte(trace.Ext), &ext) == nil && ext.ServerID != 0 {
+				deployed[ext.ServerID] = true
+				continue
+			}
+			for _, server := range servers {
+				if server.Server.IP != "" && strings.Contains(trace.Ext, server.Server.IP) {
+					deployed[server.ServerID] = true
 					break
 				}
 			}
 		}
 	}
-
-	// project server has changed
-	if publishTraceServerCount != len(projectServers) {
-		needToPublish = true
-	}
-	if needToPublish == false {
-		ch := make(chan bool, len(projectServers))
-		for _, projectServer := range projectServers {
-			go func(projectServer model.ProjectServer) {
-				var dockerScript docker.Script
-				cmdEntity := cmd.New(projectServer.Server.OS)
-				destDir := cmd.Join(project.SymlinkPath, project.LastPublishToken)
-				scriptName := fmt.Sprintf("goploy-after-deploy-p%d-s%d.%s", project.ID, projectServer.ServerID, pkg.GetScriptExt(project.Script.AfterDeploy.Mode))
-
-				if project.Script.AfterDeploy.Content != "" {
-					scriptContent := project.ReplaceVars(project.Script.AfterDeploy.Content)
-					scriptContent = project.ReplaceCustomVars(scriptContent)
-					scriptContent = projectServer.ReplaceVars(scriptContent)
-
-					if project.Script.AfterDeploy.Mode == "yaml" {
-						_ = yaml.Unmarshal([]byte(scriptContent), &dockerScript)
-
-						for stepIndex, step := range dockerScript.Steps {
-							scriptName = fmt.Sprintf("goploy-after-deploy-p%d-s%d-y%d", project.ID, projectServer.ServerID, stepIndex)
-							// delete the script
-							step.Commands = append(step.Commands, fmt.Sprintf("rm -f %s", docker.GetDockerProjectScriptPath(project.ID, scriptName)))
-							scriptContent = strings.Join(step.Commands, "\n")
-							err = os.WriteFile(filepath.Join(config.GetProjectPath(project.ID), scriptName), []byte(scriptContent), 0755)
-							if err != nil {
-								log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " write file err: " + err.Error())
-								ch <- false
-								return
-							}
-						}
-					} else {
-						err = os.WriteFile(filepath.Join(config.GetProjectPath(project.ID), scriptName), []byte(scriptContent), 0755)
-						if err != nil {
-							log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " write file err: " + err.Error())
-							ch <- false
-							return
-						}
-					}
-				}
-
-				transmitterEntity := transmitter.New(project, projectServer)
-				if transmitterOutput, err := transmitterEntity.Exec(); err != nil {
-					log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " transmit exec err: " + err.Error() + ", output: " + transmitterOutput)
-					ch <- false
-					return
-				}
-
-				client, err := projectServer.ToSSHConfig().Dial()
-				if err != nil {
-					log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " dial err: " + err.Error())
-					ch <- false
-					return
-				}
-				defer client.Close()
-
-				session, err := client.NewSession()
-				if err != nil {
-					log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " new session err: " + err.Error())
-					ch <- false
-					return
-				}
-				defer session.Close()
-
-				// check if the path is existed or not
-				if output, err := session.CombinedOutput("cd " + pkg.QuoteShellPath(projectServer.Server.OS, destDir)); err != nil {
-					log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " check symlink path err: " + err.Error() + ", detail: " + string(output))
-					ch <- false
-					return
-				}
-
-				if project.Script.AfterDeploy.Mode == "yaml" && len(dockerScript.Steps) > 0 {
-					dockerConfig := docker.Config{
-						ProjectID:   project.ID,
-						ProjectPath: project.Path,
-						Server:      projectServer.Server,
-					}
-
-					if err := dockerConfig.Setup(); err != nil {
-						log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " setup docker err: " + err.Error())
-						ch <- false
-						return
-					}
-
-					for stepIndex, step := range dockerScript.Steps {
-						step.ScriptName = fmt.Sprintf("goploy-after-deploy-p%d-s%d-y%d", project.ID, projectServer.ServerID, stepIndex)
-						dockerOutput, dockerErr := dockerConfig.Run(step)
-
-						scriptFullName := filepath.Join(config.GetProjectPath(project.ID), step.ScriptName)
-						_ = os.Remove(scriptFullName)
-
-						if dockerErr != nil {
-							log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " run docker script err: " + dockerErr.Error() + ", detail: " + dockerOutput)
-							ch <- false
-							return
-						}
-					}
-				} else {
-					afterDeployCommands := []string{cmdEntity.Symlink(destDir, project.Path), cmdEntity.ChangeDirTime(destDir)}
-					afterDeployScriptPath := cmd.Join(project.Path, scriptName)
-					afterDeployCommands = append(afterDeployCommands, cmdEntity.Script(project.Script.AfterDeploy.Mode, afterDeployScriptPath))
-					afterDeployCommands = append(afterDeployCommands, cmdEntity.Remove(afterDeployScriptPath))
-
-					session, err = client.NewSession()
-					defer session.Close()
-					if err != nil {
-						log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " new session err: " + err.Error())
-						ch <- false
-						return
-					}
-
-					// redirect to project path
-					if output, err := session.CombinedOutput(strings.Join(afterDeployCommands, "&&")); err != nil {
-						log.Error("projectID:" + strconv.FormatInt(project.ID, 10) + " symlink err: " + err.Error() + ", detail: " + string(output))
-						ch <- false
-						return
-					}
-				}
-
-				ch <- true
-			}(projectServer)
-		}
-
-		for i := 0; i < len(projectServers); i++ {
-			if <-ch == false {
-				needToPublish = true
-				break
-			}
-		}
-		close(ch)
-		if needToPublish == false {
-			_ = model.PublishTrace{
-				Token:      reqData.Token,
-				UpdateTime: time.Now().Format("20060102150405"),
-			}.EditUpdateTimeByToken()
-			project.PublisherID = gp.UserInfo.ID
-			project.PublisherName = gp.UserInfo.Name
-			project.LastPublishToken = reqData.Token
-			_ = project.Publish()
-			return response.JSON{Data: RespData{
-				Type:  "symlink",
-				Token: reqData.Token,
-			}}
+	for _, server := range servers {
+		if !deployed[server.ServerID] {
+			canRollback = false
 		}
 	}
-
-	if needToPublish == true {
-		repoEntity, _ := repo.GetRepo(project.RepoType)
-		if !repoEntity.CanRollback() {
-			return response.JSON{Code: response.Error, Message: fmt.Sprintf("plesae enable symlink to rollback the %s repo", project.RepoType)}
-		}
-
-		project.PublisherID = gp.UserInfo.ID
-		project.PublisherName = gp.UserInfo.Name
-		project.DeployState = model.ProjectDeploying
-		project.LastPublishToken = uuid.New().String()
-		err = project.Publish()
-		if err != nil {
-			return response.JSON{Code: response.Error, Message: err.Error()}
-		}
-		deploy.AddTask(deploy.Gsync{
-			UserInfo:       gp.UserInfo,
-			Project:        project,
-			ProjectServers: projectServers,
-			CommitID:       commitInfo.Commit,
-			Branch:         commitInfo.Branch,
-		})
-	}
-	return response.JSON{Data: RespData{
-		Type:  "publish",
-		Token: project.LastPublishToken,
-	}}
+	return task, canRollback && len(deployed) == len(servers), nil
 }
 
 // GreyPublish publishes the project on the selected servers

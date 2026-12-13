@@ -2,6 +2,9 @@ package deploy
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -17,14 +20,10 @@ func (gsync *Gsync) repoStage() error {
 	})
 	gsync.PublishTrace.Type = model.Pull
 	gsync.PublishTrace.InsertTime = time.Now().Format("20060102150405")
-	var err error
-	r, _ := repo.GetRepo(gsync.Project.RepoType)
-	if len(gsync.CommitID) == 0 {
-		err = r.Follow(gsync.Project.ID, "origin/"+gsync.Project.Branch, gsync.Project.URL, gsync.Project.Branch)
-	} else {
-		err = r.Follow(gsync.Project.ID, gsync.CommitID, gsync.Project.URL, gsync.Project.Branch)
+	r, err := repo.GetRepo(gsync.Project.RepoType)
+	if err == nil {
+		err = gsync.follow(r)
 	}
-
 	if err != nil {
 		gsync.PublishTrace.Detail = err.Error()
 		gsync.PublishTrace.State = model.Fail
@@ -32,23 +31,6 @@ func (gsync *Gsync) repoStage() error {
 			log.Errorf(projectLogFormat, gsync.Project.ID, err)
 		}
 		return err
-	}
-
-	commitList, err := r.CommitLog(gsync.Project.ID, 1)
-	if err != nil {
-		gsync.PublishTrace.Detail = err.Error()
-		gsync.PublishTrace.State = model.Fail
-		if _, err := gsync.PublishTrace.AddRow(); err != nil {
-			log.Errorf(projectLogFormat, gsync.Project.ID, err)
-		}
-		return err
-	}
-
-	gsync.CommitInfo = commitList[0]
-	if gsync.Branch != "" {
-		gsync.CommitInfo.Branch = gsync.Branch
-	} else {
-		gsync.CommitInfo.Branch = "origin/" + gsync.Project.Branch
 	}
 
 	ext, _ := json.Marshal(gsync.CommitInfo)
@@ -57,5 +39,44 @@ func (gsync *Gsync) repoStage() error {
 	if _, err := gsync.PublishTrace.AddRow(); err != nil {
 		log.Errorf(projectLogFormat, gsync.Project.ID, err)
 	}
+	return nil
+}
+
+func (gsync *Gsync) follow(r repo.Repo) error {
+	project := gsync.Project
+	target, branch := gsync.CommitID, gsync.Branch
+	if target == "" || branch == "" {
+		branch = "origin/" + project.Branch
+	}
+	if target == "" {
+		target = branch
+	}
+	if err := r.Follow(project.ID, target, project.URL, project.Branch); err != nil {
+		return err
+	}
+	commits, err := r.CommitLog(project.ID, 1)
+	if err != nil {
+		return err
+	}
+	if len(commits) == 0 {
+		return errors.New("repository returned no commit information")
+	}
+
+	info := commits[0]
+	info.Branch = branch
+	// Tags can move after publication. Keep the recorded value, including
+	// an empty tag, when rebuilding the same revision.
+	if history := gsync.CommitInfo; history.Commit != "" {
+		if history.Commit != info.Commit && !(project.RepoType == model.RepoGit && strings.HasPrefix(info.Commit, history.Commit)) {
+			return fmt.Errorf("expected revision %s, checked out %s", history.Commit, info.Commit)
+		}
+		// An older trace without a branch must not inherit today's project setting.
+		info.Branch = gsync.Branch
+		info.Tag = history.Tag
+		if history.Timestamp != 0 {
+			info.Timestamp = history.Timestamp
+		}
+	}
+	gsync.CommitInfo = info
 	return nil
 }

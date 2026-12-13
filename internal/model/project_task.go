@@ -108,7 +108,7 @@ func (pt ProjectTask) GetListByProjectID(pagination Pagination) (ProjectTasks, P
 // GetNotRunListLTDate -
 func (pt ProjectTask) GetNotRunListLTDate(date string) (ProjectTasks, error) {
 	rows, err := sq.
-		Select("id, project_id, commit, date").
+		Select("id, project_id, branch, commit, date").
 		From(projectTaskTable).
 		Where(sq.LtOrEq{"date": date}).
 		Where(sq.Eq{"state": Enable, "is_run": NotRun}).
@@ -124,6 +124,7 @@ func (pt ProjectTask) GetNotRunListLTDate(date string) (ProjectTasks, error) {
 		if err := rows.Scan(
 			&projectTask.ID,
 			&projectTask.ProjectID,
+			&projectTask.Branch,
 			&projectTask.CommitID,
 			&projectTask.Date,
 		); err != nil {
