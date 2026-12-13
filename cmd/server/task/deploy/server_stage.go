@@ -9,10 +9,8 @@ import (
 	"github.com/zhenorzz/goploy/config"
 	"github.com/zhenorzz/goploy/internal/model"
 	"github.com/zhenorzz/goploy/internal/pipeline/docker"
-	"github.com/zhenorzz/goploy/internal/pkg"
 	"github.com/zhenorzz/goploy/internal/pkg/cmd"
 	"github.com/zhenorzz/goploy/internal/transmitter"
-	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,32 +29,28 @@ func (gsync *Gsync) serverStage() error {
 		project := gsync.Project
 		publishTraceModel := gsync.PublishTrace
 		publishTraceModel.InsertTime = time.Now().Format("20060102150405")
-		// write after deploy script for rsync
-		var dockerScript docker.Script
-		scriptName := fmt.Sprintf("goploy-after-deploy-p%d-s%d.%s", project.ID, projectServer.ServerID, pkg.GetScriptExt(project.Script.AfterDeploy.Mode))
-		scriptContent := ""
-		if project.Script.AfterDeploy.Content != "" {
-			scriptContent = project.ReplaceVars(project.Script.AfterDeploy.Content)
-			scriptContent = project.ReplaceCustomVars(scriptContent)
-			scriptContent = projectServer.ReplaceVars(scriptContent)
-			scriptContent = strings.Replace(scriptContent, "${SERVER_TOTAL_NUMBER}", strconv.Itoa(len(gsync.ProjectServers)), -1)
-			scriptContent = strings.Replace(scriptContent, "${SERVER_SERIAL_NUMBER}", strconv.Itoa(index), -1)
-
-			if project.Script.AfterDeploy.Mode == "yaml" {
-				_ = yaml.Unmarshal([]byte(scriptContent), &dockerScript)
-
-				for stepIndex, step := range dockerScript.Steps {
-					scriptName = fmt.Sprintf("goploy-after-deploy-p%d-s%d-y%d", project.ID, projectServer.ServerID, stepIndex)
-					// delete the script
-					step.Commands = append(step.Commands, fmt.Sprintf("rm -f %s", docker.GetDockerProjectScriptPath(project.ID, scriptName)))
-					scriptContent = strings.Join(step.Commands, "\n")
-					project.Script.AfterDeploy.ScriptNames = append(project.Script.AfterDeploy.ScriptNames, scriptName)
-					_ = os.WriteFile(filepath.Join(config.GetProjectPath(project.ID), scriptName), []byte(scriptContent), 0755)
+		scripts, err := gsync.AfterDeployScripts(projectServer, index)
+		if err == nil {
+			project.Script.AfterDeploy.ScriptNames = nil
+			for _, script := range scripts {
+				content := script.Content
+				if script.Step != nil {
+					content += "\nrm -f " + docker.GetDockerProjectScriptPath(project.ID, script.Name)
 				}
-			} else {
-				project.Script.AfterDeploy.ScriptNames = append(project.Script.AfterDeploy.ScriptNames, scriptName)
-				_ = os.WriteFile(filepath.Join(config.GetProjectPath(project.ID), scriptName), []byte(scriptContent), 0755)
+				if err = os.WriteFile(filepath.Join(config.GetProjectPath(project.ID), script.Name), []byte(content), 0755); err != nil {
+					break
+				}
+				project.Script.AfterDeploy.ScriptNames = append(project.Script.AfterDeploy.ScriptNames, script.Name)
 			}
+		}
+		if err != nil {
+			publishTraceModel.Detail = err.Error()
+			publishTraceModel.State = model.Fail
+			if _, err := publishTraceModel.AddRow(); err != nil {
+				log.Errorf(projectLogFormat, project.ID, err)
+			}
+			ch <- syncMessage{serverName: projectServer.Server.Name, projectID: project.ID, detail: err.Error(), state: model.ProjectFail}
+			return
 		}
 
 		transmitterEntity := transmitter.New(project, projectServer)
@@ -92,7 +86,7 @@ func (gsync *Gsync) serverStage() error {
 			}
 		}
 
-		if project.Script.AfterDeploy.Mode == "yaml" && len(dockerScript.Steps) > 0 {
+		if len(scripts) > 0 && scripts[0].Step != nil {
 			dockerConfig := docker.Config{
 				ProjectID:   project.ID,
 				ProjectPath: project.Path,
@@ -115,20 +109,19 @@ func (gsync *Gsync) serverStage() error {
 				return
 			}
 
-			for stepIndex, step := range dockerScript.Steps {
+			for _, script := range scripts {
 				publishTraceModel.Type = model.AfterDeploy
 				publishTraceModel.InsertTime = time.Now().Format("20060102150405")
 
-				step.ScriptName = fmt.Sprintf("goploy-after-deploy-p%d-s%d-y%d", project.ID, projectServer.ServerID, stepIndex)
+				step := *script.Step
 				dockerOutput, dockerErr := dockerConfig.Run(step)
 
-				scriptContent = strings.Join(step.Commands, "\n")
 				ext, _ = json.Marshal(struct {
 					ServerID   int64  `json:"serverId"`
 					ServerName string `json:"serverName"`
 					Script     string `json:"script"`
 					Step       string `json:"step"`
-				}{projectServer.ServerID, projectServer.Server.Name, scriptContent, step.Name})
+				}{projectServer.ServerID, projectServer.Server.Name, script.Content, step.Name})
 				publishTraceModel.Ext = string(ext)
 
 				scriptFullName := filepath.Join(config.GetProjectPath(project.ID), step.ScriptName)
@@ -164,8 +157,10 @@ func (gsync *Gsync) serverStage() error {
 				afterDeployCommands = append(afterDeployCommands, cmdEntity.Symlink(destDir, project.Path))
 			}
 
-			if project.Script.AfterDeploy.Content != "" {
-				afterDeployScriptPath := cmd.Join(project.Path, scriptName)
+			var scriptContent string
+			if len(scripts) > 0 {
+				scriptContent = scripts[0].Content
+				afterDeployScriptPath := cmd.Join(project.Path, scripts[0].Name)
 				afterDeployCommands = append(afterDeployCommands, cmdEntity.Script(project.Script.AfterDeploy.Mode, afterDeployScriptPath))
 				afterDeployCommands = append(afterDeployCommands, cmdEntity.Remove(afterDeployScriptPath))
 			}

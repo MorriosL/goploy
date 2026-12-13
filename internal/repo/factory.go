@@ -56,23 +56,32 @@ func GetRepo(repoType string) (Repo, error) {
 	return nil, fmt.Errorf("wrong repo type passed")
 }
 
-func (commitInfo CommitInfo) ReplaceVars(script string) string {
-	scriptVars := map[string]string{
-		"${COMMIT_TAG}":       commitInfo.Tag,
-		"${COMMIT_BRANCH}":    commitInfo.Branch,
-		"${COMMIT_ID}":        commitInfo.Commit,
-		"${COMMIT_SHORT_ID}":  commitInfo.Commit,
-		"${COMMIT_AUTHOR}":    commitInfo.Author,
-		"${COMMIT_TIMESTAMP}": strconv.FormatInt(commitInfo.Timestamp, 10),
-		"${COMMIT_MESSAGE}":   commitInfo.Message,
-	}
+// ReplaceVars also exposes the free-text fields used by local scripts.
+func (c CommitInfo) ReplaceVars(script string) string {
+	return c.replaceVars(script, "${COMMIT_AUTHOR}", c.Author, "${COMMIT_MESSAGE}", c.Message)
+}
 
-	if len(commitInfo.Commit) > 6 {
-		scriptVars["${COMMIT_SHORT_ID}"] = commitInfo.Commit[0:6]
+// ReplaceDeployVars leaves existing custom names for the project's normal
+// replacement pass. NewReplacer uses the first match for a duplicate key.
+func (c CommitInfo) ReplaceDeployVars(script string, custom ...model.ProjectScriptCustomVariable) string {
+	var keep []string
+	for _, variable := range custom {
+		if strings.HasPrefix(variable.Name, "COMMIT_") {
+			key := "${" + variable.Name + "}"
+			keep = append(keep, key, key)
+		}
 	}
+	return c.replaceVars(script, keep...)
+}
 
-	for key, value := range scriptVars {
-		script = strings.Replace(script, key, value, -1)
-	}
-	return script
+func (c CommitInfo) replaceVars(script string, extra ...string) string {
+	shortID := c.Commit[:min(len(c.Commit), 6)]
+	pairs := append(extra,
+		"${COMMIT_ID}", c.Commit,
+		"${COMMIT_SHORT_ID}", shortID,
+		"${COMMIT_TAG}", c.Tag,
+		"${COMMIT_BRANCH}", c.Branch,
+		"${COMMIT_TIMESTAMP}", strconv.FormatInt(c.Timestamp, 10),
+	)
+	return strings.NewReplacer(pairs...).Replace(script)
 }

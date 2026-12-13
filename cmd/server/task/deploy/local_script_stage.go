@@ -10,7 +10,6 @@ import (
 	"github.com/zhenorzz/goploy/internal/model"
 	"github.com/zhenorzz/goploy/internal/pipeline/docker"
 	"github.com/zhenorzz/goploy/internal/pkg"
-	"gopkg.in/yaml.v3"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,6 +68,11 @@ func (gsync *Gsync) runLocalScript() error {
 	log.Tracef(projectLogFormat, gsync.Project.ID, content)
 
 	commitInfo := gsync.CommitInfo
+	var prefix string
+	if shellMode(mode) {
+		prefix = bindCommitRefs(content, &commitInfo)
+		prefix += bindRef(content, "PROJECT_BRANCH", &project.Branch)
+	}
 	srcPath := config.GetProjectPath(project.ID)
 	scriptMode := "bash"
 	if mode != "" {
@@ -81,8 +85,10 @@ func (gsync *Gsync) runLocalScript() error {
 
 	// run yaml script by docker
 	if mode == "yaml" {
-		var dockerScript docker.Script
-		_ = yaml.Unmarshal([]byte(scriptText), &dockerScript)
+		dockerScript, err := gsync.parsePipeline(scriptText, prefix)
+		if err != nil {
+			return fmt.Errorf("parse %s script: %w", scriptName, err)
+		}
 
 		projectPath, err := filepath.Abs(config.GetProjectPath(project.ID))
 		if err != nil {
@@ -104,7 +110,7 @@ func (gsync *Gsync) runLocalScript() error {
 
 		for stepIndex, step := range dockerScript.Steps {
 			gsync.PublishTrace.InsertTime = time.Now().Format("20060102150405")
-			scriptText = strings.Join(step.Commands, "\n")
+			scriptText = withShellRefs(prefix, strings.Join(step.Commands, "\n"))
 			tmpScriptName := scriptName + fmt.Sprintf("-y%d", stepIndex)
 			scriptFullName := filepath.Join(srcPath, tmpScriptName)
 			step.ScriptName = tmpScriptName
@@ -137,6 +143,7 @@ func (gsync *Gsync) runLocalScript() error {
 			}
 		}
 	} else {
+		scriptText = withShellRefs(prefix, scriptText)
 		scriptName += fmt.Sprintf(".%s", pkg.GetScriptExt(mode))
 		scriptFullName := filepath.Join(srcPath, scriptName)
 		_ = os.WriteFile(scriptFullName, []byte(scriptText), 0755)
