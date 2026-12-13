@@ -624,10 +624,10 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 	var commitInfo repo.CommitInfo
 	publishTraceServerCount := 0
 	for _, publishTrace := range publishTraceList {
-		// publish failed
-		if publishTrace.State == 0 {
+		// A failed step may precede the target commit in the result set.
+		if publishTrace.State == model.Fail {
 			needToPublish = true
-			break
+			continue
 		}
 
 		if publishTrace.Type == model.Queue {
@@ -640,11 +640,18 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 				// set the token script
 				project.Script = queueExt.Script
 			}
-		} else if publishTrace.Type == model.Pull {
+		} else if publishTrace.Type == model.Pull && publishTrace.Ext != "" {
 			err := json.Unmarshal([]byte(publishTrace.Ext), &commitInfo)
 			if err != nil {
 				return response.JSON{Code: response.Error, Message: err.Error()}
 			}
+			// Older Git traces stored a leading space or the full HEAD
+			// decoration when no tag was present.
+			tag := strings.TrimSpace(commitInfo.Tag)
+			if strings.HasPrefix(tag, "HEAD -> ") || strings.Contains(tag, ", ") {
+				tag = ""
+			}
+			commitInfo.Tag = tag
 		} else if publishTrace.Type == model.Deploy {
 			for _, projectServer := range projectServers {
 				if strings.Contains(publishTrace.Ext, projectServer.Server.IP) {
@@ -809,6 +816,15 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 			return response.JSON{Code: response.Error, Message: fmt.Sprintf("plesae enable symlink to rollback the %s repo", project.RepoType)}
 		}
 
+		// Do not substitute the current branch head for an unknown release.
+		if commitInfo.Commit == "" {
+			for _, trace := range publishTraceList {
+				if trace.Type == model.Deploy {
+					return response.JSON{Code: response.Error, Message: "cannot rebuild release without a recorded commit ID"}
+				}
+			}
+		}
+
 		project.PublisherID = gp.UserInfo.ID
 		project.PublisherName = gp.UserInfo.Name
 		project.DeployState = model.ProjectDeploying
@@ -821,6 +837,7 @@ func (Deploy) Rebuild(gp *server.Goploy) server.Response {
 			UserInfo:       gp.UserInfo,
 			Project:        project,
 			ProjectServers: projectServers,
+			CommitInfo:     commitInfo,
 			CommitID:       commitInfo.Commit,
 			Branch:         commitInfo.Branch,
 		})
