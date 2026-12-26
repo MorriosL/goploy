@@ -812,6 +812,15 @@ watch(
   }
 )
 
+watch(
+  () => websocketStore.reconnectCount,
+  (count) => {
+    if (count > 0) {
+      getList()
+    }
+  }
+)
+
 refreshList()
 
 function refreshList() {
