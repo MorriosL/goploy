@@ -400,6 +400,7 @@ func TestNamespaceUserDeleteProjectBindings(t *testing.T) {
 func TestStaleProjectUserMigration(t *testing.T) {
 	db := setupSQLiteTestDB(t)
 	_, err := db.Exec(`
+		UPDATE system_config SET value = '1.20.3' WHERE ` + "`key`" + ` = 'version';
 		INSERT INTO namespace_user (namespace_id, user_id) VALUES (2, 2);
 		INSERT INTO project (id, namespace_id, script) VALUES (1, 1, '{}'), (2, 2, '{}');
 		INSERT INTO project_user (project_id, user_id) VALUES (1, 1), (1, 2), (2, 2), (999, 1);
