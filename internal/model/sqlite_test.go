@@ -348,8 +348,8 @@ func TestSQLiteCoreQueries(t *testing.T) {
 		t.Fatalf("ProjectTask.GetListByProjectID failed: err=%v tasks=%+v total=%d", err, tasks, taskPage.Total)
 	}
 	dueTasks, err := (ProjectTask{}).GetNotRunListLTDate(time.Now().Add(time.Minute).Format(time.DateTime))
-	if err != nil || len(dueTasks) != 1 {
-		t.Fatalf("ProjectTask.GetNotRunListLTDate failed: err=%v len=%d", err, len(dueTasks))
+	if err != nil || len(dueTasks) != 1 || dueTasks[0].Branch != "main" || dueTasks[0].CommitID != "abcdef123456" {
+		t.Fatalf("ProjectTask.GetNotRunListLTDate failed: err=%v tasks=%+v", err, dueTasks)
 	}
 	if err := (ProjectTask{ID: taskID}).SetRun(); err != nil {
 		t.Fatalf("ProjectTask.SetRun failed: %v", err)
