@@ -166,3 +166,91 @@ func TestWebhookHandlerProjectState(t *testing.T) {
 		t.Fatalf("expected Deny/'Project is disabled', got code=%d message=%q", jsonResp.Code, jsonResp.Message)
 	}
 }
+
+func TestRebuildCommitMetadata(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "goploy.db")
+	runner, err := model.Open(config.DBConfig{Type: "sqlite", Database: dbPath})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	if err := runner.ImportSQL(database.GoploySQL); err != nil {
+		t.Fatalf("import schema failed: %v", err)
+	}
+	prevDB := model.DB
+	model.DB = runner
+	t.Cleanup(func() {
+		model.DB = prevDB
+		_ = runner.Close()
+	})
+
+	projID, err := (model.Project{
+		NamespaceID: 1,
+		Name:        "rebuild-meta-test",
+		RepoType:    model.RepoGit,
+		URL:         "https://example.com/org/repo.git",
+		Path:        "/tmp/rebuild-meta",
+		Environment: 1,
+		Branch:      "main",
+	}).AddRow()
+	if err != nil {
+		t.Fatalf("Project.AddRow failed: %v", err)
+	}
+
+	gp := &server.Goploy{}
+	gp.Namespace.ID = 1
+	gp.Namespace.PermissionIDs = map[int64]struct{}{config.GetAllDeployList: {}}
+	gp.UserInfo.ID = 1
+	gp.UserInfo.Name = "admin"
+	d := Deploy{}
+
+	// Case 1: failed AfterDeploy precedes succeeded Pull + Deploy in trace list.
+	tokWithFail := "tok-fail-before-pull"
+	_, err = runner.Exec(`
+		INSERT INTO publish_trace (token, project_id, project_name, detail, state, publisher_id, publisher_name, type, ext) VALUES
+		(?, ?, 'rebuild-meta-test', 'failed step', ?, 1, 'admin', ?, ''),
+		(?, ?, 'rebuild-meta-test', 'pulled', ?, 1, 'admin', ?, '{"commit":"abcdef123456","branch":"origin/release","tag":" v1.0"}'),
+		(?, ?, 'rebuild-meta-test', 'deployed', ?, 1, 'admin', ?, '{}');
+	`,
+		tokWithFail, projID, model.Fail, model.AfterDeploy,
+		tokWithFail, projID, model.Success, model.Pull,
+		tokWithFail, projID, model.Success, model.Deploy,
+	)
+	if err != nil {
+		t.Fatalf("insert publish traces (case 1) failed: %v", err)
+	}
+
+	gp.Body = []byte(`{"projectId":` + strconv.FormatInt(projID, 10) + `,"token":"` + tokWithFail + `"}`)
+	jsonResp, ok := d.Rebuild(gp).(response.JSON)
+	if !ok {
+		t.Fatalf("expected response.JSON, got %T", jsonResp)
+	}
+	if jsonResp.Code != response.Pass {
+		t.Fatalf("expected Pass for rebuild with failed trace before Pull, got code=%d message=%q", jsonResp.Code, jsonResp.Message)
+	}
+	updated, err := (model.Project{ID: projID}).GetData()
+	if err != nil {
+		t.Fatalf("Project.GetData failed: %v", err)
+	}
+	if updated.DeployState != model.ProjectDeploying {
+		t.Fatalf("expected DeployState=ProjectDeploying, got %d", updated.DeployState)
+	}
+
+	// Case 2: Deploy record without any recorded Pull commit must be rejected.
+	tokNoCommit := "tok-no-commit"
+	_, err = runner.Exec(`
+		INSERT INTO publish_trace (token, project_id, project_name, detail, state, publisher_id, publisher_name, type, ext) VALUES
+		(?, ?, 'rebuild-meta-test', 'deployed', ?, 1, 'admin', ?, '{}');
+	`, tokNoCommit, projID, model.Success, model.Deploy)
+	if err != nil {
+		t.Fatalf("insert publish traces (case 2) failed: %v", err)
+	}
+
+	gp.Body = []byte(`{"projectId":` + strconv.FormatInt(projID, 10) + `,"token":"` + tokNoCommit + `"}`)
+	jsonResp, ok = d.Rebuild(gp).(response.JSON)
+	if !ok {
+		t.Fatalf("expected response.JSON, got %T", jsonResp)
+	}
+	if jsonResp.Code != response.Error || jsonResp.Message != "cannot rebuild release without a recorded commit ID" {
+		t.Fatalf("expected Error/'cannot rebuild release without a recorded commit ID', got code=%d message=%q", jsonResp.Code, jsonResp.Message)
+	}
+}
